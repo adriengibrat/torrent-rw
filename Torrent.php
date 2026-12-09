@@ -24,7 +24,9 @@
  * '<br>comment: ', $torrent->comment(),
  * '<br>piece_length: ', $torrent->piece_length(),
  * '<br>size: ', $torrent->size( 2 ),
- * '<br>hash info: ', $torrent->hash_info(),
+ * '<br>hash info: ', $torrent->hash_info() - SHA-1 v1 hash (40 characters),
+ * '<br>hash info v2: ', $torrent->hash_info_v2() - SHA-256 v2 hash (64 characters) (BitTorrent v2),
+ * '<br>hash info deluge: ', $torrent->hash_info_deluge() - SHA-256 v2 hash (40 characters) (BitTorrent v2),
  * '<br>stats: ';
  * var_dump( $torrent->scrape() );
  * echo '<br>content: ';
