@@ -4,6 +4,8 @@
  *
  * PHP version 5.2+ (with cURL extention enabled)
  *
+ * Torrent RW PHP Class - http://github.com/adriengibrat/torrent-rw
+ *
  * 1) Features:
  * - Decode torrent file or data from local file and distant url
  * - Build torrent from source folder/file(s) or distant url
@@ -76,6 +78,9 @@ class Torrent
      * @var array List of error occurred
      */
     protected static $_errors = [];
+
+    /** @var string|null Original bencoded info dictionary (when reading a torrent) */
+    protected $raw_info = null;
 
     /** Read and decode torrent file/data OR build a torrent from source folder/file(s)
      * Supported signatures:
@@ -218,7 +223,7 @@ class Torrent
     {
         return is_null($name) ?
             isset($this->info['name']) ? $this->info['name'] : null :
-            $this->touch($this->info['name'] = (string) $name);
+            $this->invalidate_raw_info($this->touch($this->info['name'] = (string) $name));
     }
 
     /** Getter and setter of private flag
@@ -231,7 +236,7 @@ class Torrent
     {
         return is_null($private) ?
             !empty($this->info['private']) :
-            $this->touch($this->info['private'] = $private ? 1 : 0);
+            $this->invalidate_raw_info($this->touch($this->info['private'] = $private ? 1 : 0));
     }
 
     /** Getter and setter of torrent source
@@ -244,7 +249,7 @@ class Torrent
     {
         return is_null($source) ?
             isset($this->info['source']) ? $this->info['source'] : null :
-            $this->touch($this->info['source'] = (string) $source);
+            $this->invalidate_raw_info($this->touch($this->info['source'] = (string) $source));
     }
 
     /** Getter and setter of webseed(s) url list ( GetRight implementation )
@@ -292,9 +297,50 @@ class Torrent
      */
     public function hash_info()
     {
-        return isset($this->info) ?
-            sha1(self::encode($this->info)) :
-            null;
+        // BitTorrent v1 info-hash (SHA-1). Hybrid torrents have this
+        // identifier as well as their BitTorrent v2 identifier.
+        if (!isset($this->info) || !$this->has_v1_info()) {
+            return null;
+        }
+
+        return sha1($this->get_raw_info());
+    }
+
+    /** Return the BitTorrent v2 info-hash (SHA-256), or null for v1 torrents. */
+    public function hash_info_v2()
+    {
+        if (!isset($this->info) || !$this->is_v2()) {
+            return null;
+        }
+
+        return hash('sha256', $this->get_raw_info());
+    }
+
+    /** Return the 40-character value displayed by Deluge in the supplied example. */
+    public function hash_info_deluge()
+    {
+        $hash = $this->hash_info_v2();
+        return $hash === null ? null : substr($hash, 0, 40);
+    }
+
+    /** True when the torrent contains the v1 pieces field. */
+    private function has_v1_info()
+    {
+        return isset($this->info) && isset($this->info['pieces']);
+    }
+
+    /** True when the torrent declares the BitTorrent v2 meta version. */
+    private function is_v2()
+    {
+        return isset($this->info)
+            && isset($this->info['meta version'])
+            && (int) $this->info['meta version'] === 2;
+    }
+
+    /** Return original info bytes when available, otherwise bencode info. */
+    private function get_raw_info()
+    {
+        return $this->raw_info !== null ? $this->raw_info : self::encode($this->info);
     }
 
     /** List torrent content
@@ -473,8 +519,32 @@ class Torrent
     public function magnet($html = true)
     {
         $ampersand = $html ? '&amp;' : '&';
+        $xt = [];
 
-        return sprintf('magnet:?xt=urn:btih:%2$s%1$sdn=%3$s%1$sxl=%4$d%1$str=%5$s', $ampersand, $this->hash_info(), urlencode($this->name()), $this->size(), implode($ampersand . 'tr=', self::untier($this->announce())));
+        // Hybrid torrents publish both identifiers; pure v2 torrents only btmh.
+        $v1 = $this->hash_info();
+        if ($v1 !== null) {
+            $xt[] = 'xt=urn:btih:' . $v1;
+        }
+
+        $v2 = $this->hash_info_v2();
+        if ($v2 !== null) {
+            // Multihash prefix: 0x12 = SHA-256, 0x20 = 32-byte digest.
+            $xt[] = 'xt=urn:btmh:1220' . $v2;
+        }
+
+        if (!$xt) {
+            return '';
+        }
+
+        $params = $xt;
+        $params[] = 'dn=' . rawurlencode((string) $this->name());
+        $params[] = 'xl=' . (int) $this->size();
+        foreach (self::untier($this->announce()) as $tracker) {
+            $params[] = 'tr=' . rawurlencode($tracker);
+        }
+
+        return 'magnet:?' . implode($ampersand, $params);
     }
 
     /**** Encode BitTorrent ****/
@@ -555,13 +625,119 @@ class Torrent
      *
      * @return array decoded torrent data
      */
-    protected static function decode($string)
+    protected function decode($string)
     {
         $data = is_file($string) || self::url_exists($string) ?
             self::file_get_contents($string) :
             $string;
 
+        if (!is_string($data) || $data === '') {
+            return [];
+        }
+
+        // The info-hash is calculated from the exact original bencoded bytes.
+        $this->raw_info = self::extract_raw_info($data);
+
         return (array) self::decode_data($data);
+    }
+
+    /** Keep the original bencoded info dictionary without re-encoding it. */
+    private static function extract_raw_info($data)
+    {
+        $offset = 0;
+        $length = strlen($data);
+
+        if ($length === 0 || $data[$offset] !== 'd') {
+            return null;
+        }
+        ++$offset;
+
+        while ($offset < $length && $data[$offset] !== 'e') {
+            $key = self::read_bencode_string($data, $offset);
+            if ($key === null) {
+                return null;
+            }
+
+            $value_start = $offset;
+            if (!self::skip_bencode_value($data, $offset)) {
+                return null;
+            }
+
+            if ($key === 'info') {
+                return substr($data, $value_start, $offset - $value_start);
+            }
+        }
+
+        return null;
+    }
+
+    /** Read a bencoded byte string and advance the offset. */
+    private static function read_bencode_string($data, &$offset)
+    {
+        $colon = strpos($data, ':', $offset);
+        if ($colon === false) {
+            return null;
+        }
+
+        $length_text = substr($data, $offset, $colon - $offset);
+        if ($length_text === '' || !ctype_digit($length_text)) {
+            return null;
+        }
+
+        $string_length = (int) $length_text;
+        $start = $colon + 1;
+        if ($start + $string_length > strlen($data)) {
+            return null;
+        }
+
+        $offset = $start + $string_length;
+        return substr($data, $start, $string_length);
+    }
+
+    /** Skip one complete bencoded value, preserving binary strings. */
+    private static function skip_bencode_value($data, &$offset)
+    {
+        $length = strlen($data);
+        if ($offset >= $length) {
+            return false;
+        }
+
+        $type = $data[$offset];
+
+        if ($type >= '0' && $type <= '9') {
+            return self::read_bencode_string($data, $offset) !== null;
+        }
+
+        if ($type === 'i') {
+            $end = strpos($data, 'e', $offset + 1);
+            if ($end === false) return false;
+            $offset = $end + 1;
+            return true;
+        }
+
+        if ($type === 'l' || $type === 'd') {
+            ++$offset;
+            while ($offset < $length && $data[$offset] !== 'e') {
+                if ($type === 'd' && self::read_bencode_string($data, $offset) === null) {
+                    return false;
+                }
+                if (!self::skip_bencode_value($data, $offset)) {
+                    return false;
+                }
+            }
+            if ($offset >= $length) return false;
+            ++$offset;
+            return true;
+        }
+
+        return false;
+    }
+
+    /** Invalidate the cached original info bytes after changing info fields. */
+    private function invalidate_raw_info($value)
+    {
+        $this->raw_info = null;
+        return $value;
     }
 
     /** Decode torrent data
@@ -726,7 +902,8 @@ class Torrent
      */
     protected function touch($void = null)
     {
-        $this->{'created by'}    = 'Torrent RW PHP Class - http://github.com/adriengibrat/torrent-rw';
+        global $confweb;
+        $this->{'created by'}    = 'WwW.SeRieCaNaL.CoM - ' . $confweb['global']['httpweb'];
         $this->{'creation date'} = time();
 
         return $void;
