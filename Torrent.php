@@ -305,7 +305,13 @@ class Torrent
             return null;
         }
 
-        return sha1($this->get_raw_info());
+        $raw_info = $this->get_raw_info();
+
+        if ($raw_info === '') {
+            return null;
+        }
+
+        return sha1($raw_info);
     }
 
     /** Return the BitTorrent v2 info-hash (SHA-256), or null for v1 torrents. */
@@ -342,7 +348,17 @@ class Torrent
     /** Return original info bytes when available, otherwise bencode info. */
     private function get_raw_info()
     {
-        return $this->raw_info !== null ? $this->raw_info : self::encode($this->info);
+        // Use original bytes only when they are not empty.
+        if (is_string($this->raw_info) && $this->raw_info !== '') {
+            return $this->raw_info;
+        }
+
+        // For newly created torrents, encode the info dictionary.
+        if (isset($this->info) && is_array($this->info)) {
+            return self::encode($this->info);
+        }
+
+        return '';
     }
 
     /** List torrent content
@@ -904,7 +920,8 @@ class Torrent
      */
     protected function touch($void = null)
     {
-        $this->{'created by'}    = 'Torrent RW PHP Class - http://github.com/adriengibrat/torrent-rw';
+        global $confweb;
+        $this->{'created by'}    = 'WwW.SeRieCaNaL.CoM - ' . $confweb['global']['httpweb'];
         $this->{'creation date'} = time();
 
         return $void;
