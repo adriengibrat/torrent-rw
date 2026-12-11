@@ -920,8 +920,7 @@ class Torrent
      */
     protected function touch($void = null)
     {
-        global $confweb;
-        $this->{'created by'}    = 'WwW.SeRieCaNaL.CoM - ' . $confweb['global']['httpweb'];
+        $this->{'created by'}    = 'Torrent RW PHP Class - http://github.com/adriengibrat/torrent-rw';
         $this->{'creation date'} = time();
 
         return $void;
